@@ -22,9 +22,12 @@ import numpy as np
 
 from . import config
 from .asr import Transcriber
+from .live import LiveTranscription
 from .recorder import Recorder
 
 log = logging.getLogger("dictate")
+
+LOAD_RETRY_SEC = 60.0  # e.g. no network yet when the model has to be downloaded
 
 
 class Controller:
@@ -36,6 +39,7 @@ class Controller:
         self.hotkey_label = hotkey_label
         self.recorder = Recorder(on_level=overlay.set_level)
         self.asr = Transcriber()
+        self.live: LiveTranscription | None = None
         self.ready = False
         self.load_failed = False
         self.holding = False
@@ -51,10 +55,18 @@ class Controller:
         if fut.exception():
             log.error("Model load failed: %r", fut.exception())
             self.load_failed = True
-            self.call_main(self.ui.set_status, "warn", "Model failed to load (see log)")
+            self.call_main(self.ui.set_status, "warn", "Model failed to load, retrying (see log)")
+            retry = threading.Timer(LOAD_RETRY_SEC, self._retry_load)
+            retry.daemon = True
+            retry.start()
             return
+        self.load_failed = False
         self.ready = True
         self.call_main(self.ui.set_status, "idle", f"Ready: hold {self.hotkey_label} to dictate")
+
+    def _retry_load(self):
+        log.info("Retrying the model load")
+        self.asr.load().add_done_callback(self._on_model_loaded)
 
     def set_hotkey_label(self, label: str):
         """Hotkey was rebound (or a rebind was cancelled): refresh the status line."""
@@ -62,7 +74,7 @@ class Controller:
         if self.ready:
             self.ui.set_status("idle", f"Ready: hold {label} to dictate")
         elif self.load_failed:
-            self.ui.set_status("warn", "Model failed to load (see log)")
+            self.ui.set_status("warn", "Model failed to load, retrying (see log)")
         else:
             self.ui.set_status("loading", "Loading model…")
 
@@ -80,6 +92,8 @@ class Controller:
             self.cancelled = True
             self.ui.set_status("warn", "Microphone unavailable (check permission)")
             return
+        self.asr.warm(idle_sec=20)  # reload anything paged out while the user is still talking
+        self.live = LiveTranscription(self.asr, self.recorder.blocks) if self.asr.can_cancel else None
         self.overlay.show_recording()
         self.ui.set_status("rec")
 
@@ -87,6 +101,8 @@ class Controller:
         """Another key went down while the hotkey is held: it's a shortcut, not dictation."""
         if self.holding and self.ready and not self.cancelled:
             self.cancelled = True
+            if self.live:
+                self.live.cancel()
             self.recorder.stop()
             self.overlay.hide(success=False)
             self.ui.set_status("idle")
@@ -95,32 +111,39 @@ class Controller:
         self.holding = False
         if not self.ready or self.cancelled:
             return
-        held = time.perf_counter() - self.press_time
+        released = time.perf_counter()
+        held = released - self.press_time
+        live = self.live
+        if live:
+            if live.speaking():  # released on the last word: don't clip its end
+                self.recorder.wait_for_block()
+            live.key_released()
         audio = self.recorder.stop()
         if held < config.MIN_HOLD_SEC or len(audio) < config.SAMPLE_RATE * config.MIN_AUDIO_SEC:
+            if live:
+                live.cancel()
             self.overlay.hide(success=False)
             self.ui.set_status("idle")
             return
         self.overlay.show_transcribing()
         self.ui.set_status("busy")
-        threading.Thread(target=self._process, args=(audio,), daemon=True).start()
+        threading.Thread(target=self._process, args=(audio, live, released), daemon=True).start()
 
     # -- worker thread
-    def _process(self, audio: np.ndarray):
-        t0 = time.perf_counter()
+    def _process(self, audio: np.ndarray, live: LiveTranscription | None, released: float):
         try:
-            text = self.asr.transcribe(audio)
+            text = live.finish(audio) if live else self.asr.transcribe(audio)
         except Exception as e:
             log.exception("Transcription failed")
             self.call_main(self.overlay.show_error)
             self.call_main(self.ui.set_status, "warn", f"Error: {e}")
             return
-        elapsed = time.perf_counter() - t0
+        elapsed = time.perf_counter() - released
         secs = len(audio) / config.SAMPLE_RATE
         rms = float(np.sqrt(np.mean(audio * audio)))
         peak = float(np.max(np.abs(audio)))
-        log.info("%.1fs audio (rms %.4f, peak %.3f, mic %s) -> %.2fs: %r", secs, rms, peak,
-                 self.recorder.device or "default", elapsed, text)
+        log.info("%.1fs audio (rms %.4f, peak %.3f, mic %s) -> %.2fs%s: %r", secs, rms, peak,
+                 self.recorder.device or "default", elapsed, " (live)" if live and live.reused else "", text)
         if not text:
             _save_empty_clip(audio)
         self.call_main(self.overlay.hide, bool(text))

@@ -97,12 +97,17 @@ def _snapshot(md):
     if md is None:
         return None
     out = QMimeData()
+    has_image = md.hasImage()
     for f in md.formats():
+        # Qt offers an image in every format it can write and encodes it on request: copying them
+        # all took many seconds. The image itself is copied once below.
+        if has_image and (f.startswith("image/") or f == "application/x-qt-image"):
+            continue
         try:
             out.setData(f, md.data(f))
         except Exception:  # some native formats can't be read back; skip them
             log.debug("clipboard: skipped format %s", f)
-    if md.hasImage():
+    if has_image:
         out.setImageData(md.imageData())
     return out if out.formats() else None
 
@@ -144,7 +149,7 @@ class TrayApp:
             toggled=self._set_autostart,
         )
         log_action = QAction("Open log folder", menu, triggered=self.open_log_folder)
-        quit_action = QAction("Quit", menu, triggered=app.quit)
+        quit_action = QAction("Quit", menu, triggered=self.quit)
         menu.addAction(self.status_action)
         menu.addAction(self.last_action)
         menu.addSeparator()
@@ -304,6 +309,11 @@ class TrayApp:
         config.save_setting("microphone", name)
         log.info("Microphone set to %s", name or "system default")
 
+    def quit(self):
+        log.info("Quit by the user; staying closed until the next sign-in or manual launch")
+        config.QUIT_MARKER.touch()
+        self.app.quit()
+
     def open_log_folder(self):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(config.LOG_PATH.parent)))
 
@@ -314,10 +324,12 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     if not QSystemTrayIcon.isSystemTrayAvailable():
         log.error("No system tray available")
-    _tray = TrayApp(app)  # noqa: F841 - keep alive
+    tray = TrayApp(app)
     # Let Ctrl+C in a console stop the app: Python only sees SIGINT between Qt events.
-    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    signal.signal(signal.SIGINT, lambda *_: tray.quit())
     wake = QTimer()
     wake.timeout.connect(lambda: None)
     wake.start(250)
-    sys.exit(app.exec())
+    code = app.exec()
+    log.info("Exiting (code %d)", code)
+    sys.exit(code)

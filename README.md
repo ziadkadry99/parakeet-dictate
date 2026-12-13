@@ -82,7 +82,9 @@ uv run parakeet-dictate          # keeps a console open so you can watch the log
 The first launch downloads the model (~670 MB). After that it starts in a few seconds.
 
 From now on it **starts automatically when you sign in to Windows**. You only need to run
-it by hand this once. To turn this off, untick **Start with Windows** in the tray menu.
+it by hand this once. If it ever stops unexpectedly, a scheduled task restarts it within
+2 minutes (**Quit** keeps it closed until you next sign in or launch it). To turn all of this
+off, untick **Start with Windows** in the tray menu.
 
 **4. Allow microphone access** if Windows asks: **Settings → Privacy & security →
 Microphone → Let desktop apps access your microphone**.
@@ -165,9 +167,9 @@ time you open the menu.
 | **Last: …** | click to copy the last transcript again |
 | **Set Hotkey…** / **Reset Hotkey** | change the hold key |
 | **Microphone** | choose the input device (Windows) |
-| **Start with Windows** | launch automatically at sign-in; on by default (Windows) |
+| **Start with Windows** | launch automatically at sign-in and restart if it stops; on by default (Windows) |
 | **Open log folder** | for troubleshooting (Windows) |
-| **Quit** | exit |
+| **Quit** | exit, and stay closed until the next sign-in or manual launch |
 
 ---
 
@@ -188,7 +190,8 @@ time you open the menu.
 |---|---|---|
 | Settings | `%LOCALAPPDATA%\ParakeetDictate\settings.json` | `~/Library/Application Support/ParakeetDictate/settings.json` |
 | Log | `%LOCALAPPDATA%\ParakeetDictate\ParakeetDictate.log` | `~/Library/Logs/ParakeetDictate.log` |
-| Model | Hugging Face cache (`~/.cache/huggingface`) | same |
+| Crash log | `%LOCALAPPDATA%\ParakeetDictate\ParakeetDictate-crash.log` | `~/Library/Logs/ParakeetDictate-crash.log` |
+| Model | `%LOCALAPPDATA%\ParakeetDictate\models` | Hugging Face cache (`~/.cache/huggingface`) |
 
 ---
 
@@ -200,11 +203,18 @@ time you open the menu.
 | UI | menu-bar app (rumps / AppKit) | tray app (Qt / PySide6) |
 | Hotkey | Quartz event tap | low-level keyboard hook (pynput) |
 
+**Optional: a faster model (Windows).** `uv run tools/optimize_model.py` rebuilds the speech model
+for CPU dictation (temporarily needs about 8 GB of disk space), then restart the app. On an
+i9-13900K it was about twice as fast as the standard download, with fewer word errors (2.4% vs
+3.6% on 400 LibriSpeech clips). It's meant for CPUs with VNNI (Intel 11th gen+, AMD Zen 4+).
+Delete `%LOCALAPPDATA%\ParakeetDictate\models\optimized` to go back.
+
 **Environment variables**
 
 | Variable | Default | |
 |---|---|---|
 | `PARAKEET_BACKEND` | `mlx` on macOS, `onnx` elsewhere | `onnx` also runs on macOS, which helps when testing the Windows code path |
+| `PARAKEET_THREADS` | up to 8 | CPU threads for the ONNX model |
 | `PARAKEET_QUANT` | `int8` | ONNX model quantization; empty string = full fp32 (~2.4 GB) |
 
 <details>
@@ -214,6 +224,7 @@ time you open the menu.
 parakeet_dictate/
   controller.py     platform-independent state machine (press / release / cancel -> paste)
   asr.py            Parakeet backends: MLX and ONNX
+  live.py           transcribes during pauses while you talk (ONNX), so release is near-instant
   recorder.py       16 kHz mic capture + device selection (sounddevice)
   overlay_model.py  pill animation: springs, waveform and colours (no UI toolkit)
   config.py         paths, settings.json, logging, single-instance lock
@@ -222,9 +233,10 @@ parakeet_dictate/
   mac_overlay.py    macOS: NSPanel renderer for the pill
   win_app.py        Windows: Qt tray, clipboard + Ctrl+V, first-run Fn capture, mic menu
   win_hotkey.py     Windows: low-level keyboard hook, hotkey matching and rebinding
-  win_autostart.py  Windows: Start with Windows (HKCU Run key)
+  win_autostart.py  Windows: Start with Windows (HKCU Run key) + keep-alive scheduled task
   qt_overlay.py     Windows: Qt renderer for the pill
 dictate.py          launch script (the macOS .app runs this)
+tools/optimize_model.py  builds the faster int8 model
 demo_gradio.py      browser demo with timestamps (macOS: uv sync --group demo)
 docs/               Windows port notes
 ```

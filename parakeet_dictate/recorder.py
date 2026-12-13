@@ -3,6 +3,7 @@
 import logging
 import sys
 import threading
+import time
 
 import numpy as np
 import sounddevice as sd
@@ -89,6 +90,16 @@ class Recorder:
                 callback=self._callback, extra_settings=extra,
             )
             self._stream.start()
+
+    def blocks(self) -> list[np.ndarray]:
+        """What has been recorded so far; also valid after stop(), until the next start()."""
+        return list(self._chunks)
+
+    def wait_for_block(self, timeout: float = 0.06):
+        """Wait for the block being filled right now: stop() throws an unfinished one away."""
+        count, deadline = len(self._chunks), time.perf_counter() + timeout
+        while len(self._chunks) == count and time.perf_counter() < deadline:
+            time.sleep(0.002)
 
     def stop(self) -> np.ndarray:
         with self._lock:
