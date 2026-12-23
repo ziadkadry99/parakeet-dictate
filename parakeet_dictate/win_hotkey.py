@@ -7,6 +7,8 @@ can be bound, including vendor keys that arrive as vk 0xFF + a scan code:
 Fn: on most laptops Fn is handled inside the keyboard firmware and Windows never sees it.
 Some keyboards do report it. So the default is "whatever your Fn key sends": on first launch
 the app asks you to press Fn and records it; if nothing arrives it falls back to Right Ctrl.
+
+Hotkey+Ctrl pastes the last dictation again (Shift if the hotkey is a Ctrl key).
 """
 
 import ctypes
@@ -20,6 +22,8 @@ WM_KEYDOWN, WM_SYSKEYDOWN = 0x0100, 0x0104
 LLKHF_EXTENDED, LLKHF_LOWER_IL_INJECTED, LLKHF_INJECTED = 0x01, 0x02, 0x10
 VK_ESCAPE = 0x1B
 FAKE_ALTGR_CTRL_SCAN = 0x21D   # AltGr sends a synthetic Left Ctrl with this scan code
+
+SHIFT_VKS, CTRL_VKS = (0xA0, 0xA1), (0xA2, 0xA3)
 
 RIGHT_CTRL = {"vk": 0xA3, "scan": 0x1D, "ext": True, "name": "Right Ctrl"}
 
@@ -53,9 +57,8 @@ class WinHotkey:
     UI thread via call_main. The hook callback must return fast or Windows drops the hook."""
 
     def __init__(self, spec: dict, ctl, call_main):
-        self.spec = spec
         self.ctl, self.call_main = ctl, call_main
-        self.down = False
+        self.set_spec(spec)
         self._capture = None  # callback(spec) while waiting for a key to bind
         self._accept = None
         self.listener = keyboard.Listener(win32_event_filter=self._filter)
@@ -76,6 +79,13 @@ class WinHotkey:
     def set_spec(self, spec: dict):
         self.spec = spec
         self.down = False
+        self.repaste_vks = SHIFT_VKS if spec["vk"] in CTRL_VKS else CTRL_VKS
+        self.mods = set()  # repaste modifiers currently down
+
+    def _modifier_held(self) -> bool:
+        # Key-ups are missed while the lock screen or a UAC prompt is up: check they're really down.
+        self.mods = {vk for vk in self.mods if ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000}
+        return bool(self.mods)
 
     def _matches(self, vk, scan, ext) -> bool:
         s = self.spec
@@ -107,11 +117,19 @@ class WinHotkey:
             if self._matches(vk, scan, ext):
                 if is_down and not self.down:       # repeats arrive as more key-downs
                     self.down = True
-                    self.call_main(self.ctl.press)
+                    self.call_main(self.ctl.press, self._modifier_held())
                 elif not is_down and self.down:
                     self.down = False
                     self.call_main(self.ctl.release)
-            elif is_down and self.down:
+            elif vk in self.repaste_vks:
+                if is_down and vk not in self.mods:
+                    self.mods.add(vk)
+                    self.call_main(self.ctl.modifier_down)
+                elif not is_down and vk in self.mods:
+                    self.mods.discard(vk)
+                    if not self.mods:
+                        self.call_main(self.ctl.modifier_up)
+            elif is_down and (self.down or self.mods):
                 self.call_main(self.ctl.other_key)
         except Exception:
             log.exception("hotkey filter")

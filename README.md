@@ -32,6 +32,8 @@ on your own machine, so there's no cloud, no account and no subscription.
 - **🎙️ Choose your microphone** from the tray menu (Windows).
 - **🔌 Starts with Windows** automatically (you can turn this off in the tray menu).
 - **🔁 Pick your own hold key**: Fn, Right Ctrl, F13, or almost any other key.
+- **↩️ Paste it again.** If the text landed in the wrong place, press the hotkey + **Ctrl** to
+  paste the last dictation again.
 - **🫧 A small waveform bar** at the bottom of the screen shows when it's listening.
 
 ## 🚀 How it works
@@ -151,6 +153,17 @@ arrives within 20 seconds, the app uses Right Ctrl.
 
 To change it: tray/menu-bar icon → **Set Hotkey…**, then press the key you want to hold
 (Esc cancels). **Reset Hotkey** goes back to the default.
+
+### Pasting the last dictation again
+
+If the text went to the wrong place, click where you want it, then press the **hotkey + Ctrl**
+together and let go (**Fn + Control** on a Mac). The last dictation is pasted when both keys are up.
+
+- If your hotkey is itself a Ctrl key (such as the Windows default, **Right Ctrl**), use
+  **Shift** instead: **Right Ctrl + Shift**.
+- Press the two keys within a second of each other. Later than that, the modifier is ignored so
+  it can't interrupt a dictation.
+- The last dictation is forgotten when the app quits.
 
 ### Choosing a microphone (Windows)
 

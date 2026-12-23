@@ -1,6 +1,7 @@
 """macOS frontend: menu-bar app, hold-to-talk hotkey via a Quartz event tap, Cmd+V paste.
 
-The hotkey defaults to Fn and can be rebound from the menu ("Set Hotkey…").
+The hotkey defaults to Fn and can be rebound from the menu ("Set Hotkey…"). Hotkey+Control
+pastes the last dictation again.
 
 Needs: Microphone, Input Monitoring (to see Fn), Accessibility (to paste).
 Set System Settings > Keyboard > "Press 🌐 key to" = "Do Nothing", or macOS will also
@@ -8,6 +9,7 @@ open the emoji picker / switch input source every time you press Fn.
 """
 
 import logging
+import threading
 import time
 
 import AppKit
@@ -27,7 +29,15 @@ ICONS = {"loading": "⏳", "idle": "🎙️", "rec": "🔴", "busy": "✍️", "
 CAPTURE_TIMEOUT = 15.0
 
 
+_paste_lock = threading.Lock()
+
+
 def paste_text(text: str):
+    with _paste_lock:  # overlapping pastes would save our own text as "the previous clipboard"
+        _paste_text(text)
+
+
+def _paste_text(text: str):
     """Put text on the clipboard, send Cmd+V, then restore the previous clipboard.
 
     Called on a worker thread (blocks for PASTE_RESTORE_DELAY).

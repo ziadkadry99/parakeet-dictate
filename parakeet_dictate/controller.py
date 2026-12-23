@@ -1,7 +1,12 @@
 """Platform-independent dictation state machine.
 
 A frontend (mac_app / qt_app) owns the UI, the hotkey and text insertion, and feeds key
-events in here. press() / release() / other_key() must be called on the UI thread.
+events in here. press() / release() / other_key() / modifier_down() / modifier_up() must be
+called on the UI thread.
+
+Hotkey + modifier (Ctrl, or Shift if the hotkey is itself a Ctrl key) pastes the last
+transcript again. It happens once both keys are up, so the held keys can't mix with the
+simulated paste shortcut, and hotkey+modifier+another key stays a normal shortcut.
 
 The frontend provides:
   ui.set_status(state, text=None)   state: "loading" | "idle" | "rec" | "busy" | "warn"
@@ -27,6 +32,7 @@ from .recorder import Recorder
 
 log = logging.getLogger("dictate")
 
+REPASTE_WINDOW_SEC = 1.0  # a modifier pressed later than this is ignored, not a lost dictation
 LOAD_RETRY_SEC = 60.0  # e.g. no network yet when the model has to be downloaded
 
 
@@ -46,6 +52,9 @@ class Controller:
         self.cancelled = False
         self.press_time = 0.0
         self.last_text = ""
+        self.modifier_held = False
+        self.repaste_armed = False  # hotkey + modifier pressed: paste again when both are up
+        self.transcribing = set()   # release times of dictations not transcribed yet
 
     def start(self):
         self.ui.set_status("loading", "Loading model…")
@@ -79,12 +88,13 @@ class Controller:
             self.ui.set_status("loading", "Loading model…")
 
     # -- key events (UI thread; keep fast)
-    def press(self):
+    def press(self, modifier=False):
+        """Hotkey down. modifier: the repaste modifier was already held."""
         self.holding = True
-        if not self.ready:
-            return
-        self.cancelled = False
+        self.modifier_held = self.repaste_armed = self.cancelled = modifier
         self.press_time = time.perf_counter()
+        if modifier or not self.ready:
+            return
         try:
             self.recorder.start()
         except Exception as e:
@@ -99,6 +109,40 @@ class Controller:
 
     def other_key(self):
         """Another key went down while the hotkey is held: it's a shortcut, not dictation."""
+        self.repaste_armed = False
+        self._cancel_recording()
+
+    def modifier_down(self):
+        self.modifier_held = True
+        if (self.holding and not self.cancelled
+                and time.perf_counter() - self.press_time < REPASTE_WINDOW_SEC):
+            self._cancel_recording()
+            self.repaste_armed = True
+
+    def modifier_up(self):
+        self.modifier_held = False
+        if self.repaste_armed and not self.holding:
+            self._repaste()
+
+    def _repaste(self):
+        self.repaste_armed = False
+        if self.transcribing:
+            log.info("Repaste ignored: a dictation is about to be pasted")
+        elif not self.last_text:
+            log.info("Repaste: nothing dictated yet")
+            if self.ready:
+                self.ui.set_status("idle", "Nothing to paste again yet")
+        else:
+            log.info("Pasting the last dictation again")
+            threading.Thread(target=self._paste_text, args=(self.last_text,), daemon=True).start()
+
+    def _paste_text(self, text: str):  # worker thread
+        try:
+            self.paste(text + (" " if config.TRAILING_SPACE else ""))
+        except Exception:
+            log.exception("Paste failed")
+
+    def _cancel_recording(self):
         if self.holding and self.ready and not self.cancelled:
             self.cancelled = True
             if self.live:
@@ -109,6 +153,10 @@ class Controller:
 
     def release(self):
         self.holding = False
+        if self.repaste_armed:
+            if not self.modifier_held:
+                self._repaste()
+            return
         if not self.ready or self.cancelled:
             return
         released = time.perf_counter()
@@ -127,6 +175,7 @@ class Controller:
             return
         self.overlay.show_transcribing()
         self.ui.set_status("busy")
+        self.transcribing.add(released)
         threading.Thread(target=self._process, args=(audio, live, released), daemon=True).start()
 
     # -- worker thread
@@ -137,7 +186,11 @@ class Controller:
             log.exception("Transcription failed")
             self.call_main(self.overlay.show_error)
             self.call_main(self.ui.set_status, "warn", f"Error: {e}")
+            self.transcribing.discard(released)
             return
+        if text:
+            self.last_text = text
+        self.transcribing.discard(released)
         elapsed = time.perf_counter() - released
         secs = len(audio) / config.SAMPLE_RATE
         rms = float(np.sqrt(np.mean(audio * audio)))
@@ -148,11 +201,7 @@ class Controller:
             _save_empty_clip(audio)
         self.call_main(self.overlay.hide, bool(text))
         if text:
-            self.last_text = text
-            try:
-                self.paste(text + (" " if config.TRAILING_SPACE else ""))
-            except Exception:
-                log.exception("Paste failed")
+            self._paste_text(text)
             short = text if len(text) <= 50 else text[:47] + "…"
             self.call_main(self.ui.set_last, short)
         if text:

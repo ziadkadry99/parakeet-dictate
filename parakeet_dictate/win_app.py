@@ -5,7 +5,8 @@ Hotkey: defaults to your keyboard's Fn key. Windows only sees Fn if the keyboard
 so on first launch (no hotkey saved yet) the app asks you to press Fn and records whatever
 code arrives; if nothing does within CAPTURE_TIMEOUT it falls back to Right Ctrl. Rebind any
 time from the tray menu. Pressing another key while the hotkey is held cancels, so
-hotkey+C etc. keep working as shortcuts.
+hotkey+C etc. keep working as shortcuts. Hotkey+Ctrl (Shift if the hotkey is a Ctrl key)
+pastes the last dictation again.
 """
 
 import logging
@@ -58,13 +59,19 @@ class Paster:
     def __init__(self, call_main):
         self.call_main = call_main
         self.kb = keyboard.Controller()
+        self.saved = None
+        self.pastes = 0
 
     def paste(self, text: str):  # worker thread
         self.call_main(self._paste, text)
 
     def _paste(self, text: str):
         cb = QGuiApplication.clipboard()
-        saved = _snapshot(cb.mimeData())
+        cur = cb.mimeData()
+        if cur is None or not cur.hasFormat(OWN_FORMAT):  # else: pasting again before the restore
+            self.saved = _snapshot(cur)
+        self.pastes += 1
+        n = self.pastes
 
         md = QMimeData()
         md.setText(text)
@@ -79,9 +86,12 @@ class Paster:
         paste_mod = keyboard.Key.cmd if sys.platform == "darwin" else keyboard.Key.ctrl
         with self.kb.pressed(paste_mod):
             self.kb.tap("v")
-        QTimer.singleShot(int(config.PASTE_RESTORE_DELAY * 1000), lambda: self._restore(saved))
+        QTimer.singleShot(int(config.PASTE_RESTORE_DELAY * 1000), lambda: self._restore(n))
 
-    def _restore(self, saved):
+    def _restore(self, n):
+        if n != self.pastes:
+            return  # a newer paste is in progress and will restore
+        saved, self.saved = self.saved, None
         cb = QGuiApplication.clipboard()
         cur = cb.mimeData()
         if cur is None or not cur.hasFormat(OWN_FORMAT):

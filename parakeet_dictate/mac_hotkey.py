@@ -4,6 +4,8 @@ Stored as {"keycode": int, "name": str}. Default is Fn (keycode 63). Modifier ke
 kCGEventFlagsChanged and are tracked per side through the device-dependent flag bits; any
 other key arrives as keyDown/keyUp (auto-repeat ignored). Caps Lock can't be held, so it is
 rejected.
+
+Hotkey+Control pastes the last dictation again (Shift if the hotkey is a Control key).
 """
 
 import logging
@@ -49,13 +51,17 @@ def _key_name(keycode, event) -> str:
 
 class MacHotkey:
     def __init__(self, spec: dict, ctl):
-        self.keycode = spec["keycode"]
         self.ctl = ctl
-        self.down = False
+        self.mod_down = False
+        self.set_spec(spec)
         self._capture = None
 
     def set_spec(self, spec: dict):
         self.keycode = spec["keycode"]
+        self.repaste_flag = (
+            Quartz.kCGEventFlagMaskShift if self.keycode in (59, 62)
+            else Quartz.kCGEventFlagMaskControl
+        )
         self.down = False
 
     def capture(self, on_key):
@@ -86,7 +92,12 @@ class MacHotkey:
                 cb("caps")
             return
 
-        if keycode == self.keycode:
+        if etype == Quartz.kCGEventFlagsChanged and keycode != self.keycode:
+            mod_down = bool(flags & self.repaste_flag)
+            if mod_down != self.mod_down:
+                self.mod_down = mod_down
+                self.ctl.modifier_down() if mod_down else self.ctl.modifier_up()
+        elif keycode == self.keycode:
             if keycode in MODIFIERS:
                 if etype != Quartz.kCGEventFlagsChanged:
                     return
@@ -101,7 +112,11 @@ class MacHotkey:
                 return
             if down != self.down:
                 self.down = down
-                self.ctl.press() if down else self.ctl.release()
-        elif etype == Quartz.kCGEventKeyDown and self.down:
+                if down:
+                    self.mod_down = bool(flags & self.repaste_flag)
+                    self.ctl.press(self.mod_down)
+                else:
+                    self.ctl.release()
+        elif etype == Quartz.kCGEventKeyDown and (self.down or self.mod_down):
             # Hotkey+other key is a shortcut (Fn+arrows, Fn+F-keys, ...), not dictation.
             self.ctl.other_key()
