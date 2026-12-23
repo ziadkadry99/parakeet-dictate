@@ -1,6 +1,6 @@
 """Speech recognition backends. Both run Parakeet TDT 0.6B v3 locally.
 
-  mlx   parakeet-mlx on Apple Silicon (Metal)
+  mlx   parakeet-mlx on Apple Silicon (Metal), see mlx_model.py
   onnx  onnx-asr on ONNX Runtime: CPU everywhere, or DirectML / CUDA if that build of
         onnxruntime is installed
 
@@ -41,7 +41,7 @@ class Job:
 
 
 class _CancellableSession:
-    """Wraps the encoder session (nearly all of the run time) to pass the job's run options."""
+    """ONNX: wraps the encoder session (nearly all of the run time) to pass the job's run options."""
 
     def __init__(self, session):
         self._session = session
@@ -60,7 +60,8 @@ class Transcriber:
         self._thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr")
         self._impl = None
         self._last_run = 0.0
-        self._encoder: _CancellableSession | None = None  # set when runs can be cancelled
+        self._encoder: _CancellableSession | None = None  # ONNX, if runs can be cancelled
+        self._job: Job | None = None  # the one running now
 
     def load(self) -> Future:
         return self._thread.submit(self._load)
@@ -71,21 +72,24 @@ class Transcriber:
 
     @property
     def can_cancel(self) -> bool:
-        return self._encoder is not None
+        return self.backend == "mlx" or self._encoder is not None
 
     def submit(self, audio: np.ndarray) -> Job:
         """Start a transcription that can be cancelled (only if can_cancel)."""
-        import onnxruntime as rt
-
         job = Job()
-        job.run_options = rt.RunOptions()
+        if self._encoder is not None:
+            import onnxruntime as rt
+
+            job.run_options = rt.RunOptions()
         job.future = self._thread.submit(self._run_job, job, audio)
         return job
 
     def _run_job(self, job: Job, audio: np.ndarray) -> str:
         if job.cancelled:
             return ""
-        self._encoder.run_options = job.run_options
+        self._job = job
+        if self._encoder is not None:
+            self._encoder.run_options = job.run_options
         try:
             return self._run(audio)
         except Exception:
@@ -93,7 +97,12 @@ class Transcriber:
                 return ""
             raise
         finally:
-            self._encoder.run_options = None
+            self._job = None
+            if self._encoder is not None:
+                self._encoder.run_options = None
+
+    def _job_cancelled(self) -> bool:
+        return self._job is not None and self._job.cancelled
 
     def _run(self, audio: np.ndarray) -> str:
         try:
@@ -103,8 +112,10 @@ class Transcriber:
 
     def warm(self, idle_sec: float):
         """Run a second of silence if the model has been idle this long. After long idle periods
-        Windows pages the model out, and reading it back made the next dictation take 10+ s."""
-        if self.backend == "onnx" and self._impl and time.monotonic() - self._last_run >= idle_sec:
+        the OS pages the model out (Windows) or swaps it (macOS), and reading it back made the
+        next dictation take 10+ s. MLX's set_wired_limit doesn't prevent that: macOS unpins GPU
+        memory a few seconds after the last run."""
+        if self._impl and time.monotonic() - self._last_run >= idle_sec:
             self._thread.submit(self._run, np.zeros(config.SAMPLE_RATE, dtype=np.float32))
 
     def _keep_warm(self):
@@ -115,30 +126,21 @@ class Transcriber:
     def _load(self):
         t0 = time.perf_counter()
         if self.backend == "mlx":
-            self._impl = _load_mlx()
+            self._impl = _load_mlx(self._job_cancelled)
         elif self.backend == "onnx":
             self._impl, self._encoder = _load_onnx()
         else:
             raise ValueError(f"Unknown PARAKEET_BACKEND {self.backend!r}")
         self._run(np.zeros(config.SAMPLE_RATE, dtype=np.float32))  # warm up kernels
-        if self.backend == "onnx":
-            threading.Thread(target=self._keep_warm, name="keep-warm", daemon=True).start()
+        threading.Thread(target=self._keep_warm, name="keep-warm", daemon=True).start()
         log.info("Model ready (%s) in %.1fs", self.backend, time.perf_counter() - t0)
 
 
-def _load_mlx():
-    import mlx.core as mx
-    from parakeet_mlx import from_pretrained
-    from parakeet_mlx.audio import get_logmel
+def _load_mlx(cancelled):
+    from .mlx_model import MlxParakeet
 
-    model = from_pretrained(config.MLX_MODEL_ID)
-
-    def run(audio: np.ndarray) -> str:
-        # Mel features must be computed in float32 (same as parakeet's own load_audio path).
-        mel = get_logmel(mx.array(audio, dtype=mx.float32), model.preprocessor_config)
-        return model.generate(mel)[0].text.strip()
-
-    return run
+    model = MlxParakeet(config.MLX_MODEL_ID)
+    return _padded(lambda audio: model(audio, cancelled))
 
 
 def _load_onnx():
@@ -170,22 +172,10 @@ def _load_onnx():
     else:
         log.warning("This onnx-asr version can't cancel runs; transcribing only at key release")
 
-    def recognize(audio: np.ndarray, before: float, after: float) -> str:
-        padded = np.pad(audio, (int(before * config.SAMPLE_RATE), int(after * config.SAMPLE_RATE)))
-        return model.recognize(padded, sample_rate=config.SAMPLE_RATE).strip()
+    def recognize(audio: np.ndarray) -> str:
+        return model.recognize(audio, sample_rate=config.SAMPLE_RATE).strip()
 
-    def run(audio: np.ndarray) -> str:
-        audio = audio.astype(np.float32, copy=False)
-        text = recognize(audio, *PADDING)
-        if not text and _has_speech(audio):
-            for padding in RETRY_PADDING:
-                text = recognize(audio, *padding)
-                if text:
-                    log.info("Got no text at first; retry with padding %s worked", padding)
-                    break
-        return text
-
-    return run, encoder
+    return _padded(recognize), encoder
 
 
 # Seconds of silence added before and after. Parakeet often returns nothing when a recording
@@ -194,6 +184,26 @@ def _load_onnx():
 # more. (Making the decoder's blank token less likely instead makes it invent whole phrases.)
 PADDING = (0.25, 0.25)
 RETRY_PADDING = ((0.0, 0.0), (0.4, 0.4))
+
+
+def _padded(recognize):
+    """Add the padding, and try again with other values if speech came out as nothing."""
+
+    def attempt(audio: np.ndarray, before: float, after: float) -> str:
+        return recognize(np.pad(audio, (int(before * config.SAMPLE_RATE), int(after * config.SAMPLE_RATE))))
+
+    def run(audio: np.ndarray) -> str:
+        audio = audio.astype(np.float32, copy=False)
+        text = attempt(audio, *PADDING)
+        if not text and _has_speech(audio):
+            for padding in RETRY_PADDING:
+                text = attempt(audio, *padding)
+                if text:
+                    log.info("Got no text at first; retry with padding %s worked", padding)
+                    break
+        return text
+
+    return run
 
 
 def _has_speech(audio: np.ndarray) -> bool:

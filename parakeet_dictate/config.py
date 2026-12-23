@@ -16,6 +16,7 @@ MIN_HOLD_SEC = 0.25          # shorter hotkey taps are treated as accidental and
 MIN_AUDIO_SEC = 0.2
 PASTE_RESTORE_DELAY = 0.4    # wait for the target app to read the clipboard before restoring it
 TRAILING_SPACE = True        # so consecutive dictations don't run together
+AUTOSAVE_SEC = 3.0           # how often an in-progress recording is written to RECOVERY_DIR
 
 # ASR backend: "mlx" (Apple Silicon) or "onnx" (Windows, or anywhere ONNX Runtime runs).
 BACKEND = os.environ.get("PARAKEET_BACKEND", "mlx" if IS_MAC else "onnx")
@@ -26,18 +27,20 @@ ONNX_QUANTIZATION = os.environ.get("PARAKEET_QUANT", "int8") or None
 # More threads than this gain little, and ORT's default (all cores) is several times slower when
 # the machine is busy, because every step waits for the most delayed thread.
 ONNX_THREADS = int(os.environ.get("PARAKEET_THREADS", min(8, os.cpu_count() or 4)))
-KEEP_WARM_SEC = 60.0         # ONNX only: run the idle model this often so Windows keeps it in RAM
+KEEP_WARM_SEC = 30.0 if IS_MAC else 60.0  # run the idle model this often so the OS keeps it in RAM
 
 if IS_MAC:
     LOG_PATH = Path.home() / "Library/Logs/ParakeetDictate.log"
     LOCK_PATH = Path.home() / "Library/Caches/ParakeetDictate.lock"
     SETTINGS_PATH = Path.home() / "Library/Application Support/ParakeetDictate/settings.json"
+    RECOVERY_DIR = Path.home() / "Library/Application Support/ParakeetDictate/recovery"
 else:
     _base = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local/share")) / "ParakeetDictate"
     _base.mkdir(parents=True, exist_ok=True)
     LOG_PATH = _base / "ParakeetDictate.log"
     LOCK_PATH = _base / "ParakeetDictate.lock"
     SETTINGS_PATH = _base / "settings.json"
+    RECOVERY_DIR = _base / "recovery"
 
 # Windows: our own model folder, because clean-ups tend to delete the shared ~/.cache/huggingface.
 MODEL_DIR = LOG_PATH.parent / "models" if IS_WIN else None

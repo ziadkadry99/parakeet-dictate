@@ -22,13 +22,14 @@ The frontend provides:
 import logging
 import threading
 import time
+import wave
 
 import numpy as np
 
 from . import config
 from .asr import Transcriber
 from .live import LiveTranscription
-from .recorder import Recorder
+from .recorder import Recorder, RecorderStuck
 
 log = logging.getLogger("dictate")
 
@@ -51,6 +52,7 @@ class Controller:
         self.holding = False
         self.cancelled = False
         self.press_time = 0.0
+        self.rec = None
         self.last_text = ""
         self.modifier_held = False
         self.repaste_armed = False  # hotkey + modifier pressed: paste again when both are up
@@ -72,6 +74,7 @@ class Controller:
         self.load_failed = False
         self.ready = True
         self.call_main(self.ui.set_status, "idle", f"Ready: hold {self.hotkey_label} to dictate")
+        threading.Thread(target=self._recover, name="recover", daemon=True).start()
 
     def _retry_load(self):
         log.info("Retrying the model load")
@@ -87,7 +90,7 @@ class Controller:
         else:
             self.ui.set_status("loading", "Loading model…")
 
-    # -- key events (UI thread; keep fast)
+    # -- key events (UI thread; keep fast: nothing here may wait for the model or the audio device)
     def press(self, modifier=False):
         """Hotkey down. modifier: the repaste modifier was already held."""
         self.holding = True
@@ -96,16 +99,33 @@ class Controller:
         if modifier or not self.ready:
             return
         try:
-            self.recorder.start()
-        except Exception as e:
-            log.error("Mic start failed: %s", e)
+            self.rec = self.recorder.start(
+                on_error=lambda rec, e: self.call_main(self._mic_failed, rec, e)
+            )
+        except RecorderStuck as e:
+            log.error("Mic unavailable: %s", e)
             self.cancelled = True
-            self.ui.set_status("warn", "Microphone unavailable (check permission)")
+            self.ui.set_status("warn", "Microphone stuck: restart Parakeet Dictate")
+            self.overlay.show_error()
+            return
+        if self.rec is None:  # already recording
+            self.cancelled = True
             return
         self.asr.warm(idle_sec=20)  # reload anything paged out while the user is still talking
-        self.live = LiveTranscription(self.asr, self.recorder.blocks) if self.asr.can_cancel else None
+        self.live = LiveTranscription(self.asr, self.rec.blocks) if self.asr.can_cancel else None
         self.overlay.show_recording()
         self.ui.set_status("rec")
+
+    def _mic_failed(self, rec, e):
+        log.error("Mic start failed: %s", e)
+        rec.discard()
+        if rec is self.rec and not self.cancelled:
+            self.cancelled = True
+            if self.live:
+                self.live.cancel()
+            self.recorder.stop()
+            self.overlay.hide(success=False)
+        self.ui.set_status("warn", "Microphone unavailable (check permission)")
 
     def other_key(self):
         """Another key went down while the hotkey is held: it's a shortcut, not dictation."""
@@ -147,7 +167,9 @@ class Controller:
             self.cancelled = True
             if self.live:
                 self.live.cancel()
-            self.recorder.stop()
+            rec = self.recorder.stop()
+            if rec:
+                rec.discard()
             self.overlay.hide(success=False)
             self.ui.set_status("idle")
 
@@ -164,26 +186,29 @@ class Controller:
         live = self.live
         if live:
             if live.speaking():  # released on the last word: don't clip its end
-                self.recorder.wait_for_block()
+                self.rec.wait_for_block()
             live.key_released()
-        audio = self.recorder.stop()
+        rec = self.recorder.stop()
+        audio = rec.audio() if rec else np.zeros(0, dtype=np.float32)
         if held < config.MIN_HOLD_SEC or len(audio) < config.SAMPLE_RATE * config.MIN_AUDIO_SEC:
             if live:
                 live.cancel()
+            if rec:
+                rec.discard()
             self.overlay.hide(success=False)
             self.ui.set_status("idle")
             return
         self.overlay.show_transcribing()
         self.ui.set_status("busy")
         self.transcribing.add(released)
-        threading.Thread(target=self._process, args=(audio, live, released), daemon=True).start()
+        threading.Thread(target=self._process, args=(audio, rec, live, released), daemon=True).start()
 
     # -- worker thread
-    def _process(self, audio: np.ndarray, live: LiveTranscription | None, released: float):
+    def _process(self, audio: np.ndarray, rec, live: LiveTranscription | None, released: float):
         try:
             text = live.finish(audio) if live else self.asr.transcribe(audio)
         except Exception as e:
-            log.exception("Transcription failed")
+            log.exception("Transcription failed (audio kept in %s)", rec.path)
             self.call_main(self.overlay.show_error)
             self.call_main(self.ui.set_status, "warn", f"Error: {e}")
             self.transcribing.discard(released)
@@ -192,6 +217,7 @@ class Controller:
             self.last_text = text
         self.transcribing.discard(released)
         elapsed = time.perf_counter() - released
+        rec.discard()  # transcribed: the autosave copy is no longer needed
         secs = len(audio) / config.SAMPLE_RATE
         rms = float(np.sqrt(np.mean(audio * audio)))
         peak = float(np.max(np.abs(audio)))
@@ -209,6 +235,39 @@ class Controller:
         else:
             self.call_main(self.ui.set_status, "idle", f"Ready · last {secs:.1f}s: no speech recognised")
 
+    def _recover(self):
+        """Transcribe recordings left behind by a crash, hang or failed transcription.
+
+        Each one is renamed recovered-*.wav with its transcript in a matching .txt, logged,
+        and offered via "Last:" (not pasted: we don't know where the cursor is now).
+        """
+        files = sorted(config.RECOVERY_DIR.glob("recording-*.wav"))
+        recovered = []
+        for path in files:
+            try:
+                with wave.open(str(path), "rb") as w:
+                    pcm = w.readframes(w.getnframes())
+                audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32767
+                text = self.asr.transcribe(audio) if len(audio) else ""
+            except Exception:
+                log.exception("Could not recover %s", path)
+                continue
+            done = path.with_name(path.name.replace("recording-", "recovered-", 1))
+            path.rename(done)
+            if text:
+                done.with_suffix(".txt").write_text(text, encoding="utf-8")
+                recovered.append(text)
+            log.info("Recovered %.1fs from %s: %r", len(audio) / config.SAMPLE_RATE, done, text)
+        if recovered:
+            text = "\n\n".join(recovered)
+            self.last_text = text
+            short = text if len(text) <= 50 else text[:47] + "…"
+            self.call_main(self.ui.set_last, short)
+            self.call_main(
+                self.ui.set_status, "warn",
+                f"Recovered {len(recovered)} unsaved dictation(s): click Last to copy",
+            )
+
 
 EMPTY_CLIPS_KEEP = 5
 
@@ -216,8 +275,6 @@ EMPTY_CLIPS_KEEP = 5
 def _save_empty_clip(audio: np.ndarray):
     """Keep the last few recordings that produced no text, so they can be listened to.
     Stored next to the log; nothing leaves the machine."""
-    import wave
-
     try:
         folder = config.LOG_PATH.parent / "empty_clips"
         folder.mkdir(exist_ok=True)

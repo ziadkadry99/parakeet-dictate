@@ -204,7 +204,13 @@ time you open the menu.
 | Settings | `%LOCALAPPDATA%\ParakeetDictate\settings.json` | `~/Library/Application Support/ParakeetDictate/settings.json` |
 | Log | `%LOCALAPPDATA%\ParakeetDictate\ParakeetDictate.log` | `~/Library/Logs/ParakeetDictate.log` |
 | Crash log | `%LOCALAPPDATA%\ParakeetDictate\ParakeetDictate-crash.log` | `~/Library/Logs/ParakeetDictate-crash.log` |
+| Autosaved audio | `%LOCALAPPDATA%\ParakeetDictate\recovery` | `~/Library/Application Support/ParakeetDictate/recovery` |
 | Model | `%LOCALAPPDATA%\ParakeetDictate\models` | Hugging Face cache (`~/.cache/huggingface`) |
+
+**Crash safety.** While you hold the hotkey, the audio is autosaved every few seconds and deleted
+once transcribed. If the app crashes or hangs mid-dictation, the next launch transcribes whatever
+was left, saves it as `recovered-*.txt` in the same folder, and puts it under **Last:** in the menu
+so you can copy it.
 
 ---
 
@@ -215,6 +221,13 @@ time you open the menu.
 | Inference | [parakeet-mlx](https://github.com/senstella/parakeet-mlx) on Metal | [onnx-asr](https://github.com/istupakov/onnx-asr) on ONNX Runtime (CPU, int8) |
 | UI | menu-bar app (rumps / AppKit) | tray app (Qt / PySide6) |
 | Hotkey | Quartz event tap | low-level keyboard hook (pynput) |
+
+**Why it stays fast.** Pauses are transcribed while you're still talking, so little is left to do
+at release. The idle model is also run briefly every 30 s (macOS) or 60 s (Windows), because
+otherwise the OS moves it out of RAM and the next dictation takes many seconds.
+
+On macOS the speech model is converted to 8-bit as it loads, which keeps the app under 1 GB of RAM
+with the same word error rate (2.5% on 600 LibriSpeech clips).
 
 **Optional: a faster model (Windows).** `uv run tools/optimize_model.py` rebuilds the speech model
 for CPU dictation (temporarily needs about 8 GB of disk space), then restart the app. On an
@@ -237,7 +250,8 @@ Delete `%LOCALAPPDATA%\ParakeetDictate\models\optimized` to go back.
 parakeet_dictate/
   controller.py     platform-independent state machine (press / release / cancel -> paste)
   asr.py            Parakeet backends: MLX and ONNX
-  live.py           transcribes during pauses while you talk (ONNX), so release is near-instant
+  mlx_model.py      macOS: Parakeet on MLX with a fast CPU decoder
+  live.py           transcribes during pauses while you talk, so release is near-instant
   recorder.py       16 kHz mic capture + device selection (sounddevice)
   overlay_model.py  pill animation: springs, waveform and colours (no UI toolkit)
   config.py         paths, settings.json, logging, single-instance lock

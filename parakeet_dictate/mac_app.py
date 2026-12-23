@@ -97,6 +97,7 @@ class DictateApp(rumps.App):
         self.capture_token = 0
         self._request_mic()
         self._install_event_tap()
+        self._stay_responsive()
         self.ctl.start()
 
     # -- ui protocol for Controller
@@ -158,6 +159,19 @@ class DictateApp(rumps.App):
     def _request_mic(self):
         AVCaptureDevice.requestAccessForMediaType_completionHandler_(
             AVMediaTypeAudio, lambda granted: log.info("Microphone access: %s", granted)
+        )
+
+    def _stay_responsive(self):
+        """Keep App Nap from delaying the model's keep-warm runs, and reload after sleep."""
+        self._activity = AppKit.NSProcessInfo.processInfo().beginActivityWithOptions_reason_(
+            AppKit.NSActivityUserInitiatedAllowingIdleSystemSleep, "Ready to dictate at any time"
+        )
+        self._wake_observer = (
+            AppKit.NSWorkspace.sharedWorkspace().notificationCenter()
+            .addObserverForName_object_queue_usingBlock_(
+                AppKit.NSWorkspaceDidWakeNotification, None, None,
+                lambda _: self.ctl.asr.warm(idle_sec=0),  # the idle clock stops during sleep
+            )
         )
 
     def _install_event_tap(self):
