@@ -50,6 +50,8 @@ OPTIMIZED_MODEL_FILES = ("encoder-model.int8.onnx", "decoder_joint-model.int8.on
 # Exists after the user quits on purpose, so the keep-alive task leaves the app closed. Any
 # normal launch (including the one at sign-in) removes it.
 QUIT_MARKER = LOCK_PATH.with_suffix(".quit")
+# How other programs find the local API (api.py): its port and token for this run.
+API_PATH = SETTINGS_PATH.with_name("api.json")
 CRASH_LOG_PATH = LOG_PATH.with_name("ParakeetDictate-crash.log")
 
 

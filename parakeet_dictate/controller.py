@@ -8,6 +8,10 @@ Hotkey + modifier (Ctrl, or Shift if the hotkey is itself a Ctrl key) pastes the
 transcript again. It happens once both keys are up, so the held keys can't mix with the
 simulated paste shortcut, and hotkey+modifier+another key stays a normal shortcut.
 
+Another program can hold its own key instead (api.py): remote_start() / remote_stop() /
+remote_cancel(), also on the UI thread. Its words go back to it: they are not pasted and are
+not the "last dictation". One microphone, one recording: whoever starts second is refused.
+
 The frontend provides:
   ui.set_status(state, text=None)   state: "loading" | "idle" | "rec" | "busy" | "warn"
                                     (frontends also use "capture" while rebinding)
@@ -27,6 +31,7 @@ import wave
 import numpy as np
 
 from . import config
+from .api import Api
 from .asr import Transcriber
 from .live import LiveTranscription
 from .recorder import Recorder, RecorderStuck
@@ -37,6 +42,18 @@ REPASTE_WINDOW_SEC = 1.0  # a modifier pressed later than this is ignored, not a
 LOAD_RETRY_SEC = 60.0  # e.g. no network yet when the model has to be downloaded
 
 
+class _Remote:
+    """A recording made for another program."""
+
+    def __init__(self, client, tag, overlay: bool, started: float):
+        self.client, self.tag, self.overlay, self.started = client, tag, overlay, started
+        self.rec = None
+        self.live: LiveTranscription | None = None
+
+    def send(self, event: str, **more):
+        self.client.send(event, id=self.tag, **more)
+
+
 class Controller:
     def __init__(self, ui, overlay, paste, call_main, hotkey_label: str):
         self.ui = ui
@@ -44,7 +61,7 @@ class Controller:
         self.paste = paste
         self.call_main = call_main
         self.hotkey_label = hotkey_label
-        self.recorder = Recorder(on_level=overlay.set_level)
+        self.recorder = Recorder(on_level=self._on_level)
         self.asr = Transcriber()
         self.live: LiveTranscription | None = None
         self.ready = False
@@ -56,10 +73,17 @@ class Controller:
         self.last_text = ""
         self.modifier_held = False
         self.repaste_armed = False  # hotkey + modifier pressed: paste again when both are up
+        self.remote: _Remote | None = None  # recording for another program now
+        self.api = Api(self)
         self.transcribing = set()   # release times of dictations not transcribed yet
 
     def start(self):
         self.ui.set_status("loading", "Loading model…")
+        if config.load_settings().get("api", True):
+            try:
+                self.api.start()
+            except OSError:
+                log.exception("The API could not start; dictation works without it")
         self.asr.load().add_done_callback(self._on_model_loaded)
 
     def _on_model_loaded(self, fut):
@@ -73,6 +97,7 @@ class Controller:
             return
         self.load_failed = False
         self.ready = True
+        self.api.ready()
         self.call_main(self.ui.set_status, "idle", f"Ready: hold {self.hotkey_label} to dictate")
         threading.Thread(target=self._recover, name="recover", daemon=True).start()
 
@@ -126,6 +151,77 @@ class Controller:
             self.recorder.stop()
             self.overlay.hide(success=False)
         self.ui.set_status("warn", "Microphone unavailable (check permission)")
+
+    # -- another program's key (UI thread)
+    def remote_start(self, client, tag, overlay: bool):
+        remote = _Remote(client, tag, overlay, time.perf_counter())
+        if not self.ready:
+            return remote.send("error", message="loading")
+        try:
+            remote.rec = self.recorder.start(
+                on_error=lambda rec, e: self.call_main(self._remote_mic_failed, remote, e)
+            )
+        except RecorderStuck as e:
+            log.error("Mic unavailable: %s", e)
+            return remote.send("error", message="microphone stuck")
+        if remote.rec is None:
+            return remote.send("error", message="busy")
+        self.remote = remote
+        self.asr.warm(idle_sec=20)
+        remote.live = LiveTranscription(self.asr, remote.rec.blocks) if self.asr.can_cancel else None
+        if overlay:
+            self.overlay.show_recording()
+        self.ui.set_status("rec")
+        remote.send("recording")
+
+    def _remote_mic_failed(self, remote, e):
+        log.error("Mic start failed: %s", e)
+        remote.rec.discard()
+        if remote is self.remote:
+            self._remote_drop()
+            remote.send("error", message="microphone unavailable")
+        self.ui.set_status("warn", "Microphone unavailable (check permission)")
+
+    def _remote_drop(self):
+        remote, self.remote = self.remote, None
+        if remote.live:
+            remote.live.cancel()
+        rec = self.recorder.stop()
+        if rec:
+            rec.discard()
+        if remote.overlay:
+            self.overlay.hide(success=False)
+        self.ui.set_status("idle")
+
+    def remote_cancel(self, client):
+        remote = self.remote
+        if remote and remote.client is client:
+            self._remote_drop()
+            remote.send("cancelled")
+
+    def remote_stop(self, client):
+        remote = self.remote
+        if not remote or remote.client is not client:
+            return
+        released = time.perf_counter()
+        audio, rec = self._end_recording(remote.rec, remote.live)
+        if self._too_short(released - remote.started, audio):
+            self._remote_drop()
+            rec.discard()
+            return remote.send("cancelled")
+        self.remote = None
+        if remote.overlay:
+            self.overlay.show_transcribing()
+        self.ui.set_status("busy")
+        remote.send("transcribing")
+        threading.Thread(target=self._process, args=(audio, rec, remote.live, released, remote), daemon=True).start()
+
+    def _on_level(self, rms: float):  # audio thread
+        remote = self.remote
+        if remote is None or remote.overlay:
+            self.overlay.set_level(rms)
+        if remote:
+            remote.send("level", rms=round(rms, 5))
 
     def other_key(self):
         """Another key went down while the hotkey is held: it's a shortcut, not dictation."""
@@ -184,13 +280,8 @@ class Controller:
         released = time.perf_counter()
         held = released - self.press_time
         live = self.live
-        if live:
-            if live.speaking():  # released on the last word: don't clip its end
-                self.rec.wait_for_block()
-            live.key_released()
-        rec = self.recorder.stop()
-        audio = rec.audio() if rec else np.zeros(0, dtype=np.float32)
-        if held < config.MIN_HOLD_SEC or len(audio) < config.SAMPLE_RATE * config.MIN_AUDIO_SEC:
+        audio, rec = self._end_recording(self.rec, live)
+        if self._too_short(held, audio):
             if live:
                 live.cancel()
             if rec:
@@ -203,17 +294,36 @@ class Controller:
         self.transcribing.add(released)
         threading.Thread(target=self._process, args=(audio, rec, live, released), daemon=True).start()
 
+    def _end_recording(self, rec, live: LiveTranscription | None):
+        if live:
+            if live.speaking():  # released on the last word: don't clip its end
+                rec.wait_for_block()
+            live.key_released()
+        rec = self.recorder.stop()
+        return (rec.audio() if rec else np.zeros(0, dtype=np.float32)), rec
+
+    @staticmethod
+    def _too_short(held: float, audio: np.ndarray) -> bool:
+        return held < config.MIN_HOLD_SEC or len(audio) < config.SAMPLE_RATE * config.MIN_AUDIO_SEC
+
     # -- worker thread
-    def _process(self, audio: np.ndarray, rec, live: LiveTranscription | None, released: float):
+    def _process(self, audio: np.ndarray, rec, live: LiveTranscription | None, released: float,
+                 remote: _Remote | None = None):
+        shown = remote is None or remote.overlay
         try:
             text = live.finish(audio) if live else self.asr.transcribe(audio)
         except Exception as e:
             log.exception("Transcription failed (audio kept in %s)", rec.path)
-            self.call_main(self.overlay.show_error)
+            if shown:
+                self.call_main(self.overlay.show_error)
             self.call_main(self.ui.set_status, "warn", f"Error: {e}")
+            if remote:
+                remote.send("error", message="transcription failed")
             self.transcribing.discard(released)
             return
-        if text:
+        if remote:
+            remote.send("text", text=text)
+        elif text:
             self.last_text = text
         self.transcribing.discard(released)
         elapsed = time.perf_counter() - released
@@ -225,8 +335,9 @@ class Controller:
                  self.recorder.device or "default", elapsed, " (live)" if live and live.reused else "", text)
         if not text:
             _save_empty_clip(audio)
-        self.call_main(self.overlay.hide, bool(text))
-        if text:
+        if shown:
+            self.call_main(self.overlay.hide, bool(text))
+        if text and not remote:
             self._paste_text(text)
             short = text if len(text) <= 50 else text[:47] + "…"
             self.call_main(self.ui.set_last, short)

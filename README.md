@@ -34,6 +34,8 @@ on your own machine, so there's no cloud, no account and no subscription.
 - **🔁 Pick your own hold key**: Fn, Right Ctrl, F13, or almost any other key.
 - **↩️ Paste it again.** If the text landed in the wrong place, press the hotkey + **Ctrl** to
   paste the last dictation again.
+- **🧩 Other programs can use it** through a [local API](docs/API.md): hold a key in your own app,
+  get the words back.
 - **🫧 A small waveform bar** at the bottom of the screen shows when it's listening.
 
 ## 🚀 How it works
@@ -204,6 +206,7 @@ time you open the menu.
 | Settings | `%LOCALAPPDATA%\ParakeetDictate\settings.json` | `~/Library/Application Support/ParakeetDictate/settings.json` |
 | Log | `%LOCALAPPDATA%\ParakeetDictate\ParakeetDictate.log` | `~/Library/Logs/ParakeetDictate.log` |
 | Crash log | `%LOCALAPPDATA%\ParakeetDictate\ParakeetDictate-crash.log` | `~/Library/Logs/ParakeetDictate-crash.log` |
+| API port and token | `%LOCALAPPDATA%\ParakeetDictate\api.json` | `~/Library/Application Support/ParakeetDictate/api.json` |
 | Autosaved audio | `%LOCALAPPDATA%\ParakeetDictate\recovery` | `~/Library/Application Support/ParakeetDictate/recovery` |
 | Model | `%LOCALAPPDATA%\ParakeetDictate\models` | Hugging Face cache (`~/.cache/huggingface`) |
 
@@ -249,6 +252,7 @@ Delete `%LOCALAPPDATA%\ParakeetDictate\models\optimized` to go back.
 ```
 parakeet_dictate/
   controller.py     platform-independent state machine (press / release / cancel -> paste)
+  api.py            local API: other programs start and stop a recording and get the text
   asr.py            Parakeet backends: MLX and ONNX
   mlx_model.py      macOS: Parakeet on MLX with a fast CPU decoder
   live.py           transcribes during pauses while you talk, so release is near-instant
@@ -265,7 +269,8 @@ parakeet_dictate/
 dictate.py          launch script (the macOS .app runs this)
 tools/optimize_model.py  builds the faster int8 model
 demo_gradio.py      browser demo with timestamps (macOS: uv sync --group demo)
-docs/               Windows port notes
+docs/               the local API, Windows port notes
+tests/              uv run python -m unittest discover tests
 ```
 
 </details>
